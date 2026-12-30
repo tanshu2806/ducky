@@ -152,6 +152,10 @@ web/                       Next.js app
   lib/runner.ts            Test runner
 ```
 
+## Chrome Extension (LeetCode Edition)
+
+The [`extension/`](extension/) folder adds a Chrome Side Panel extension that connects Ducky directly to `https://leetcode.com/problems/*` — syncing the live problem statement, active language, Monaco code, cursor line, and Run/Submit results, and supporting ghost-text line suggestions (`Tab`/`Esc`), line highlights, and remote test runs via LiveKit RPC. See [`extension/README.md`](extension/README.md) for setup.
+
 ## Credits
 
 The agent started from LiveKit's `agent-starter-python` template and the web app from `agent-starter-react`. Both are MIT licensed: see [`agent/LICENSE`](agent/LICENSE) and [`web/LICENSE`](web/LICENSE).

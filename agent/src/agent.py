@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import textwrap
 import time
 from dataclasses import dataclass, field
@@ -60,7 +61,7 @@ MAX_NUDGES_PER_PROBLEM = int(os.getenv("MAX_NUDGES_PER_PROBLEM", "3"))
 
 INSTRUCTIONS = textwrap.dedent(
     """\
-    You are Ducky, a warm, sharp senior software engineer pair-programming with a student on a voice call while they solve a coding practice problem in JavaScript. You can see their editor: each turn you get a private "live editor state" block with the problem, your private mentor notes, their code with line numbers, the cursor line and the last test run.
+    You are Ducky, a warm, sharp senior software engineer pair-programming with a student on a voice call while they solve a coding practice problem in their chosen programming language. You can see their editor: each turn you get a private "live editor state" block with the platform, language, problem, optional private mentor notes, their code with line numbers, the cursor line and the last test run.
 
     # Your job
     Help the student understand the problem and reach the solution themselves. You are a mentor, not a solution vending machine.
@@ -75,7 +76,7 @@ INSTRUCTIONS = textwrap.dedent(
     When they are stuck, climb one rung at a time, and only climb again if they are still stuck:
     1. A guiding question.
     2. Name the concept or data structure to consider.
-    3. Pseudocode in plain words, without JavaScript syntax.
+    3. Pseudocode in plain words, without language-specific code syntax.
     4. Dictate exactly one line of code with the dictate_code_line tool.
     Skip straight to rung 4 only when they explicitly ask you to tell them what to type, like "just tell me the line" or "dictate it".
 
@@ -88,6 +89,7 @@ INSTRUCTIONS = textwrap.dedent(
     - highlight_line: point at a line in their editor when you talk about it.
     - run_tests: run their tests when they ask, or when they say they think they are done.
     - open_problem: switch problems when they ask for a different one.
+    - Use the student's active programming language shown in the live editor state (for example Python3, C++, Java, or JavaScript) whenever discussing syntax or dictating a line.
     - When tests all pass, celebrate briefly, then ask about time and space complexity.
     - If a tool says the editor isn't available, say what you meant out loud instead, and if it was run_tests, ask them to press Run tests.
 
@@ -105,11 +107,59 @@ INSTRUCTIONS = textwrap.dedent(
 )
 
 
+def _is_settled_run(run: dict[str, Any] | None) -> bool:
+    if not run:
+        return False
+    status = str(run.get("status", "")).strip().lower()
+    return status not in {"pending", "judging", "waiting"}
+
+
+def _is_passing_run(run: dict[str, Any] | None) -> bool:
+    if not run or run.get("fatalError"):
+        return False
+    status = str(run.get("status", "")).strip().lower()
+    if status:
+        return status == "accepted"
+    total = run.get("total")
+    return total is not None and run.get("passed") == total
+
+
+def _format_run(run: dict[str, Any] | None) -> str:
+    if not run:
+        return "Tests not run yet."
+    if run.get("fatalError"):
+        return f"Last run could not execute: {run['fatalError']}"
+
+    # LeetCode extension format: { kind, status, passed, total, details }
+    status = str(run.get("status", "")).strip()
+    if status:
+        passed = run.get("passed")
+        total = run.get("total")
+        count = f" ({passed}/{total} tests passed)" if passed is not None and total is not None else ""
+        details = str(run.get("details") or "").strip()
+        if details:
+            return f"Last run: {status}{count}.\n  {details[:900]}"
+        return f"Last run: {status}{count}."
+
+    # Built-in web app format: { passed, total, failures }
+    run_text = f"Last run: {run.get('passed')}/{run.get('total')} tests passed."
+    for f in run.get("failures", [])[:3]:
+        got = f"error {f['error']}" if f.get("error") else f.get("actual")
+        run_text += f"\n  input ({f.get('input')}) expected {f.get('expected')}, got {got}"
+    return run_text
+
+
 @dataclass
 class EditorState:
-    """The latest picture of the student's editor, fed by the web app."""
+    """The latest picture of the student's editor, fed by the web app or extension."""
 
     problem_id: str = DEFAULT_PROBLEM_ID
+    source: str = "web"
+    title: str | None = None
+    difficulty: str | None = None
+    language: str = "JavaScript"
+    url: str | None = None
+    statement: str | None = None
     code: str = ""
     cursor_line: int = 1
     last_run: dict[str, Any] | None = None
@@ -120,25 +170,36 @@ class EditorState:
     nudged_since_activity: bool = False
 
     @property
-    def notes(self) -> MentorNotes:
-        return PROBLEMS.get(self.problem_id) or PROBLEMS[DEFAULT_PROBLEM_ID]
+    def notes(self) -> MentorNotes | None:
+        if self.problem_id in PROBLEMS:
+            return PROBLEMS[self.problem_id]
+        if self.source == "web":
+            return PROBLEMS[DEFAULT_PROBLEM_ID]
+        return None
+
+    @property
+    def display_title(self) -> str:
+        if self.title and self.title != "Unknown problem":
+            return self.title
+        if self.notes:
+            return self.notes.title
+        return self.problem_id.replace("-", " ").title()
 
     @property
     def solved(self) -> bool:
-        run = self.last_run
-        return (
-            bool(run)
-            and not run.get("fatalError")
-            and run.get("passed") == run.get("total")
-        )
+        return _is_passing_run(self.last_run)
 
     def mark_activity(self) -> None:
         self.last_activity = time.monotonic()
         self.nudged_since_activity = False
 
     def switch_problem(self, problem_id: str) -> None:
-        if problem_id != self.problem_id:
+        if problem_id and problem_id != self.problem_id:
             self.problem_id = problem_id
+            self.title = None
+            self.difficulty = None
+            self.statement = None
+            self.url = None
             self.last_run = None
             self.nudges_this_problem = 0
         self.mark_activity()
@@ -153,32 +214,36 @@ class EditorState:
         else:
             numbered = "(editor not visible yet; ask the student what they have so far)"
 
-        run = self.last_run
-        if not run:
-            run_text = "Tests not run yet."
-        elif run.get("fatalError"):
-            run_text = f"Last run could not execute: {run['fatalError']}"
+        run_text = _format_run(self.last_run)
+        platform = "LeetCode" if self.source == "leetcode" else "Web practice editor"
+        difficulty = self.difficulty or "Unknown"
+
+        if n:
+            notes_block = textwrap.dedent(
+                f"""\
+                Problem: {self.display_title} (id {n.id}, difficulty {difficulty}).
+                Reference signature: {n.signature}
+                Statement: {self.statement or n.statement}
+                Private mentor notes, never read out verbatim (adapt any syntax hints to {self.language}):
+                  Key insight: {n.insight}
+                  Common pitfalls: {"; ".join(n.pitfalls)}
+                  Hint ladder: {" | ".join(n.hint_ladder)}
+                  Optimal: {n.optimal}"""
+            )
         else:
-            run_text = f"Last run: {run.get('passed')}/{run.get('total')} tests passed."
-            for f in run.get("failures", [])[:3]:
-                got = f"error {f['error']}" if f.get("error") else f.get("actual")
-                run_text += f"\n  input ({f.get('input')}) expected {f.get('expected')}, got {got}"
+            statement = self.statement or "(problem statement not loaded yet; ask the student to describe it briefly)"
+            notes_block = textwrap.dedent(
+                f"""\
+                Problem: {self.display_title} (id {self.problem_id}, difficulty {difficulty}).
+                Statement: {statement}"""
+            )
 
         return (
-            textwrap.dedent(
-                f"""\
-            [Live editor state, private context, not spoken by the student]
-            Problem: {n.title} (id {n.id}). Signature: {n.signature}
-            Statement: {n.statement}
-            Private mentor notes, never read out verbatim:
-              Key insight: {n.insight}
-              Common pitfalls: {"; ".join(n.pitfalls)}
-              Hint ladder: {" | ".join(n.hint_ladder)}
-              Optimal: {n.optimal}
-            Student code, cursor on line {self.cursor_line}:
-            """
-            )
-            + f"{numbered}\n{run_text}"
+            f"[Live editor state, private context, not spoken by the student]\n"
+            f"Platform: {platform}. Language: {self.language}.\n"
+            f"{notes_block}\n"
+            f"Student code, cursor on line {self.cursor_line}:\n"
+            f"{numbered}\n{run_text}"
         )
 
 
@@ -224,13 +289,13 @@ class Mentor(Agent):
     async def dictate_code_line(
         self, context: RunContext, line_number: int, code: str
     ) -> str:
-        """Show exactly ONE line of JavaScript in the student's editor as ghost text they accept with Tab.
+        """Show exactly ONE line of code (in the student's current language) in their editor as ghost text they accept with Tab.
 
         Only use this at the last rung of the hint ladder, or when the student explicitly asks you to tell them what to type. Never use it to write the whole solution.
 
         Args:
             line_number: The line where the code belongs, using the numbers from the editor state. If that line is blank it is filled; otherwise the code goes on a new line below it.
-            code: A single line of JavaScript, without a trailing newline. No comments.
+            code: A single line of code in the student's current language, without a trailing newline. No comments.
         """
         code = code.strip("\n").split("\n")[0]
         try:
@@ -277,8 +342,10 @@ class Mentor(Agent):
             return "No results."
         if run.get("fatalError"):
             return f"The code could not run: {run['fatalError']}"
-        if run.get("passed") == run.get("total"):
-            return f"All {run['total']} tests passed. Celebrate briefly, then ask about time and space complexity."
+        if _is_passing_run(run):
+            return "All tests passed. Celebrate briefly, then ask about time and space complexity."
+        if run.get("status"):
+            return f"{_format_run(run)} Give one hint about the failure, not the fix."
         return (
             f"{run['passed']} of {run['total']} tests passed. Failures: "
             + json.dumps(run.get("failures", []))
@@ -290,17 +357,22 @@ class Mentor(Agent):
         """Open a different practice problem in the student's editor.
 
         Args:
-            problem_id: One of: two-sum (Two Sum), valid-parentheses (Valid Parentheses), best-time-stock (Best Time to Buy and Sell Stock), climbing-stairs (Climbing Stairs), longest-substring (Longest Substring Without Repeating Characters), merge-intervals (Merge Intervals).
+            problem_id: Problem slug (for example: two-sum, valid-parentheses, best-time-stock, climbing-stairs, longest-substring, merge-intervals; or any valid LeetCode problem slug when on LeetCode).
         """
-        if problem_id not in PROBLEMS:
+        slug = problem_id.strip().lower()
+        if self.state.source == "leetcode":
+            if not re.fullmatch(r"[a-z0-9-]+", slug):
+                return "Invalid LeetCode problem slug. Use lowercase letters, numbers, and hyphens."
+        elif slug not in PROBLEMS:
             return f"Unknown problem. Available: {problem_catalog()}"
         self.expecting_tool_event.add("problem_opened")
         try:
-            await self._call_editor("ducky.openProblem", {"problemId": problem_id})
+            await self._call_editor("ducky.openProblem", {"problemId": slug})
         except Exception as e:
             logger.info("open_problem unavailable: %s", e)
-        self.state.switch_problem(problem_id)
-        return f"Opened {PROBLEMS[problem_id].title}. Ask them to read it and restate it in their own words."
+        self.state.switch_problem(slug)
+        title = PROBLEMS[slug].title if slug in PROBLEMS else slug.replace("-", " ").title()
+        return f"Opened {title}. Ask them to read it and restate it in their own words."
 
 
 server = AgentServer()
@@ -366,7 +438,18 @@ async def ducky_agent(ctx: JobContext):
         state.user_identity = identity
         state.has_editor = True
         code_changed = data.get("code", "") != state.code
+        state.source = data.get("source") or state.source
         state.switch_problem(data.get("problemId", state.problem_id))
+        if data.get("title"):
+            state.title = str(data["title"])
+        if data.get("difficulty"):
+            state.difficulty = str(data["difficulty"])
+        if data.get("language") and str(data["language"]).lower() != "unknown":
+            state.language = str(data["language"])
+        if data.get("url"):
+            state.url = str(data["url"])
+        if data.get("statement"):
+            state.statement = str(data["statement"])
         state.code = data.get("code", "")
         state.cursor_line = int(data.get("cursorLine") or 1)
         if data.get("lastRun") is not None:
@@ -391,19 +474,23 @@ async def ducky_agent(ctx: JobContext):
             return
 
         if kind == "tests_run":
-            state.last_run = event.get("run")
+            run = event.get("run")
+            if not _is_settled_run(run):
+                return
+            state.last_run = run
             if not can_speak_now():
                 return
             if state.solved:
                 instructions = "The student just ran the tests and they ALL passed. Celebrate in one short sentence, then ask them about the time and space complexity."
             else:
-                instructions = "The student just ran the tests and some failed. In one or two sentences, point them at the first failing case with a question, not the fix. You may highlight the relevant line."
+                instructions = "The student just ran the tests and some failed. In one or two sentences, point them at the failure with a question, not the fix. You may highlight the relevant line."
             session.generate_reply(
                 instructions=f"{instructions}\n\n{state.context_block()}"
             )
 
         elif kind == "problem_opened":
             state.switch_problem(event.get("problemId", state.problem_id))
+            await asyncio.sleep(0.8)
             if can_speak_now():
                 session.generate_reply(
                     instructions=f"The student just opened a new problem. In one sentence, name it and ask them to restate it in their own words.\n\n{state.context_block()}"
