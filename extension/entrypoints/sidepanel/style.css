@@ -1,0 +1,317 @@
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-width: 280px;
+  background: #0c1020;
+  color: #f4f6ff;
+  font-family: Inter, system-ui, sans-serif;
+}
+
+.ducky {
+  padding: 22px 18px;
+  min-height: 100vh;
+}
+
+.header,
+.brand,
+.mentor-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.brand {
+  justify-content: flex-start;
+  gap: 11px;
+}
+
+.duck-icon {
+  display: grid;
+  place-items: center;
+  width: 43px;
+  height: 43px;
+  border-radius: 14px;
+  background: #202b46;
+  font-size: 25px;
+}
+
+h1, h2, h3, p {
+  margin-top: 0;
+}
+
+h1 {
+  margin-bottom: 2px;
+  font-size: 19px;
+}
+
+.brand p {
+  margin: 0;
+  color: #8994b2;
+  font-size: 11px;
+}
+
+.status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: #9ca8c3;
+  font-size: 11px;
+}
+
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #a0a8bb;
+}
+
+.welcome {
+  margin: 38px 0 25px;
+}
+
+.eyebrow,
+.section-label {
+  color: #8e9cff;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 1.3px;
+}
+
+.welcome h2 {
+  margin: 12px 0;
+  font-size: 27px;
+  line-height: 1.2;
+}
+
+.welcome p,
+.problem-card p {
+  color: #9ba6c0;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.problem-card,
+.code-card,
+.mentor-card {
+  padding: 17px;
+  margin-bottom: 17px;
+  border: 1px solid #27314c;
+  border-radius: 16px;
+  background: #141b30;
+}
+
+.problem-card h3 {
+  margin: 12px 0 5px;
+  font-size: 15px;
+}
+
+.problem-card p {
+  margin-bottom: 0;
+  font-size: 12px;
+}
+
+.problem-meta {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 9px;
+  color: #aab4cd;
+  font-size: 11px;
+}
+
+.code-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.code-heading h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.code-language {
+  padding: 5px 9px;
+  border-radius: 7px;
+  background: #222e58;
+  color: #aab8ff;
+  font-size: 10px;
+}
+
+.code-meta {
+  display: flex;
+  justify-content: space-between;
+  margin: 13px 0 10px;
+  color: #8994b2;
+  font-size: 10px;
+}
+
+.sync-indicator {
+  color: #67dba0;
+}
+
+.code-preview {
+  max-height: 320px;
+  overflow: auto;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid #27314c;
+  border-radius: 9px;
+  background: #0a0e1a;
+  color: #c5d3f5;
+  font-family: Consolas, 'Courier New', monospace;
+  font-size: 11px;
+  line-height: 1.65;
+  white-space: pre;
+  tab-size: 4;
+}
+
+.code-empty {
+  margin: 14px 0 0;
+  color: #8994b2;
+  font-size: 12px;
+}
+
+.mentor-heading h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.offline {
+  color: #e5a65c;
+  font-size: 10px;
+}
+
+.voice-orb {
+  display: grid;
+  place-items: center;
+  width: 76px;
+  height: 76px;
+  margin: 25px auto 14px;
+  border: 1px solid #5365b9;
+  border-radius: 50%;
+  background: #222e58;
+  font-size: 30px;
+}
+
+.voice-message {
+  color: #aab4cd;
+  text-align: center;
+  font-size: 12px;
+}
+
+.connect-button {
+  width: 100%;
+  padding: 12px;
+  border: 0;
+  border-radius: 10px;
+  background: #394b8d;
+  color: white;
+  font-weight: 600;
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+
+.coming-soon {
+  margin: 10px 0 0;
+  color: #8994b2;
+  text-align: center;
+  font-size: 10px;
+}
+
+footer {
+  margin-top: 25px;
+  color: #68738f;
+  text-align: center;
+  font-size: 10px;
+}
+
+
+
+.result-card {
+  padding: 17px;
+  margin-bottom: 17px;
+  border: 1px solid #27314c;
+  border-radius: 16px;
+  background: #141b30;
+}
+
+.result-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.result-heading h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.result-status,
+.result-success {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.result-status {
+  color: #e5a65c;
+}
+
+.result-success {
+  color: #67dba0;
+}
+
+.result-count {
+  margin: 14px 0 8px;
+  color: #aab4cd;
+  font-size: 12px;
+}
+
+.result-details {
+  max-height: 150px;
+  overflow: auto;
+  margin: 12px 0 0;
+  padding: 10px;
+  border-radius: 8px;
+  background: #0a0e1a;
+  color: #aab4cd;
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.result-empty {
+  margin: 14px 0 0;
+  color: #8994b2;
+  font-size: 12px;
+}
+
+/* Ducky LiveKit voice connection states */
+
+.mentor-heading .online {
+  color: #4ade80;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.connect-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.voice-error {
+  color: #f87171;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  margin-top: 12px;
+}
+
+.audio-container {
+  display: none;
+}
