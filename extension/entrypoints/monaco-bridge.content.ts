@@ -1,3 +1,5 @@
+import { placeSuggestion } from '../utils/monaco';
+
 interface Suggestion {
   line: number;
   code: string;
@@ -80,33 +82,6 @@ function getIndentUnit(editor: any): string {
   return '    ';
 }
 
-function placeSuggestion(source: string, suggestion: Suggestion, indentUnit: string) {
-  const lines = source.split('\n');
-  const idx = Math.min(Math.max(Math.round(suggestion.line), 1), Math.max(lines.length, 1)) - 1;
-  const target = lines[idx] ?? '';
-  const replaceBlank = target.trim() === '';
-
-  let ref = replaceBlank ? idx - 1 : idx;
-  while (ref >= 0 && (lines[ref] ?? '').trim() === '') ref--;
-  const refLine = ref >= 0 ? lines[ref] ?? '' : '';
-  const trimmedRef = refLine.trimEnd();
-  let indent = refLine.match(/^\s*/)?.[0] ?? '';
-
-  if (trimmedRef.endsWith('{') || trimmedRef.endsWith(':')) {
-    indent += indentUnit;
-  }
-
-  const rawCode = suggestion.code.replace(/\s+$/, '');
-  const alreadyIndented = /^\s/.test(rawCode);
-  let text = alreadyIndented ? rawCode : indent + rawCode;
-
-  if (!alreadyIndented && (rawCode.startsWith('}') || rawCode.startsWith(')'))) {
-    text = indent.slice(Math.min(indentUnit.length, indent.length)) + rawCode;
-  }
-
-  return { lineNumber: idx + 1, replaceBlank, text };
-}
-
 export default defineContentScript({
   matches: ['https://leetcode.com/problems/*'],
   world: 'MAIN',
@@ -142,12 +117,26 @@ export default defineContentScript({
       const model = activeEditor.getModel?.();
       if (!model) return;
 
-      const cursorLine = activeEditor.getPosition?.()?.lineNumber ?? 1;
+      const position = activeEditor.getPosition?.();
+      const cursorLine = position?.lineNumber ?? 1;
+      const cursorColumn = position?.column ?? 1;
+      let selectedCode = '';
+      try {
+        const selection = activeEditor.getSelection?.();
+        if (selection && !selection.isEmpty?.()) {
+          selectedCode = String(model.getValueInRange?.(selection) ?? '').slice(0, 1000);
+        }
+      } catch {
+        selectedCode = '';
+      }
+
       const payload = {
         code: model.getValue(),
         language: model.getLanguageId(),
         lineCount: model.getLineCount(),
         cursorLine,
+        cursorColumn,
+        selectedCode,
       };
 
       const snapshot = JSON.stringify(payload);
@@ -422,6 +411,11 @@ export default defineContentScript({
         schedulePublish(200);
       });
       if (cursorSub) disposables.push(cursorSub);
+
+      const selectionSub = editor.onDidChangeCursorSelection?.(() => {
+        schedulePublish(250);
+      });
+      if (selectionSub) disposables.push(selectionSub);
 
       const modelSub = editor.onDidChangeModel?.(() => {
         connectToMonaco();

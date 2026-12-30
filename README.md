@@ -154,7 +154,9 @@ web/                       Next.js app
 
 ## Chrome Extension (LeetCode Edition)
 
-The [`extension/`](extension/) folder adds a Chrome Side Panel extension that connects Ducky directly to `https://leetcode.com/problems/*` — syncing the live problem statement, active language, Monaco code, cursor line, and Run/Submit results, and supporting ghost-text line suggestions (`Tab`/`Esc`), line highlights, and remote test runs via LiveKit RPC. See [`extension/README.md`](extension/README.md) for setup.
+The [`extension/`](extension/) folder adds a Chrome Side Panel extension that connects Ducky directly to `https://leetcode.com/problems/*` — with live problem statement/language/code/cursor sync, structured Run/Submit error parsing with auto error-line highlights, **Mentor / Interview / Explain** modes, quick actions (`Hint`, `Review`, `Complexity`, `Dry run`), typed chat, live captions, audio-reactive orb, practice history with notes, and LiveKit RPC ghost-text suggestions (`Tab`/`Esc`).
+
+You can run the extension with either the standalone zero-dependency [`token-server/`](token-server/) (`node token-server/server.mjs`, port `3001`) or the Next.js `web/` app (port `3000`). See [`extension/README.md`](extension/README.md) and [`token-server/README.md`](token-server/README.md).
 
 ## Credits
 

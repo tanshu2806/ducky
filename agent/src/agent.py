@@ -130,16 +130,42 @@ def _format_run(run: dict[str, Any] | None) -> str:
     if run.get("fatalError"):
         return f"Last run could not execute: {run['fatalError']}"
 
-    # LeetCode extension format: { kind, status, passed, total, details }
+    # LeetCode extension format: { kind, status, passed, total, details, input, expected, output, stdout, errorMessage, errorLine, runtime, memory }
     status = str(run.get("status", "")).strip()
     if status:
+        kind = str(run.get("kind") or "").strip().lower()
+        label = "Last submission" if kind == "submit" else "Last test run"
         passed = run.get("passed")
         total = run.get("total")
         count = f" ({passed}/{total} tests passed)" if passed is not None and total is not None else ""
+        metrics = []
+        if run.get("runtime"):
+            metrics.append(f"runtime {run['runtime']}")
+        if run.get("memory"):
+            metrics.append(f"memory {run['memory']}")
+        metric_text = f" [{', '.join(metrics)}]" if metrics else ""
+
+        structured_lines = []
+        if run.get("errorLine"):
+            structured_lines.append(f"  Error line: {run['errorLine']}")
+        if run.get("errorMessage"):
+            structured_lines.append(f"  Error: {run['errorMessage']}")
+        if run.get("input"):
+            structured_lines.append(f"  Input: {run['input']}")
+        if run.get("output"):
+            structured_lines.append(f"  Output: {run['output']}")
+        if run.get("expected"):
+            structured_lines.append(f"  Expected: {run['expected']}")
+        if run.get("stdout"):
+            structured_lines.append(f"  Stdout: {run['stdout']}")
+
+        if structured_lines:
+            return f"{label}: {status}{count}{metric_text}.\n" + "\n".join(structured_lines)
+
         details = str(run.get("details") or "").strip()
         if details:
-            return f"Last run: {status}{count}.\n  {details[:900]}"
-        return f"Last run: {status}{count}."
+            return f"{label}: {status}{count}{metric_text}.\n  {details[:900]}"
+        return f"{label}: {status}{count}{metric_text}."
 
     # Built-in web app format: { passed, total, failures }
     run_text = f"Last run: {run.get('passed')}/{run.get('total')} tests passed."
@@ -149,12 +175,29 @@ def _format_run(run: dict[str, Any] | None) -> str:
     return run_text
 
 
+VALID_MODES = {"mentor", "interview", "explain"}
+
+MODE_DIRECTIVES = {
+    "mentor": "Mode: Mentor. Guide warmly using the hint ladder, one question at a time. Only dictate one line when stuck at rung 4 or explicitly asked.",
+    "interview": "Mode: Mock Interview. Act like a calm, professional technical interviewer. Do NOT volunteer hints or dictate code unprompted. Probe clarifying questions, edge cases, trade-offs, and time/space complexity. Give concise feedback after tests pass.",
+    "explain": "Mode: Explain & Learn. Focus on building deep intuition, dry-running small examples step by step, and explaining why concepts work rather than rushing into code.",
+}
+
+QUICK_ACTION_PROMPTS = {
+    "hint": "The student pressed the Hint button. Give the next single rung of the hint ladder based on their current code in one or two short sentences.",
+    "review": "The student pressed Review Code. Briefly praise what is right, then point out the most important bug, edge case, or improvement in their current code (you may highlight the line).",
+    "complexity": "The student pressed Complexity. Discuss or quiz them on the time and space complexity of their current code and whether it can be improved.",
+    "dry_run": "The student pressed Dry Run. Trace a small example input through their current code step by step in two or three spoken sentences, stopping right where something interesting or buggy happens.",
+}
+
+
 @dataclass
 class EditorState:
     """The latest picture of the student's editor, fed by the web app or extension."""
 
     problem_id: str = DEFAULT_PROBLEM_ID
     source: str = "web"
+    mentor_mode: str = "mentor"
     title: str | None = None
     difficulty: str | None = None
     language: str = "JavaScript"
@@ -162,6 +205,8 @@ class EditorState:
     statement: str | None = None
     code: str = ""
     cursor_line: int = 1
+    cursor_column: int = 1
+    selected_code: str = ""
     last_run: dict[str, Any] | None = None
     has_editor: bool = False
     user_identity: str | None = None
@@ -200,6 +245,7 @@ class EditorState:
             self.difficulty = None
             self.statement = None
             self.url = None
+            self.selected_code = ""
             self.last_run = None
             self.nudges_this_problem = 0
         self.mark_activity()
@@ -238,12 +284,20 @@ class EditorState:
                 Statement: {statement}"""
             )
 
+        mode_text = MODE_DIRECTIVES.get(self.mentor_mode, MODE_DIRECTIVES["mentor"])
+        selection_text = (
+            f"\nSelected code:\n{self.selected_code}\n"
+            if self.selected_code.strip()
+            else "\n"
+        )
+
         return (
             f"[Live editor state, private context, not spoken by the student]\n"
             f"Platform: {platform}. Language: {self.language}.\n"
+            f"{mode_text}\n"
             f"{notes_block}\n"
-            f"Student code, cursor on line {self.cursor_line}:\n"
-            f"{numbered}\n{run_text}"
+            f"Student code, cursor on line {self.cursor_line}, column {self.cursor_column}:\n"
+            f"{numbered}{selection_text}{run_text}"
         )
 
 
@@ -439,6 +493,9 @@ async def ducky_agent(ctx: JobContext):
         state.has_editor = True
         code_changed = data.get("code", "") != state.code
         state.source = data.get("source") or state.source
+        incoming_mode = str(data.get("mentorMode") or "").strip().lower()
+        if incoming_mode in VALID_MODES:
+            state.mentor_mode = incoming_mode
         state.switch_problem(data.get("problemId", state.problem_id))
         if data.get("title"):
             state.title = str(data["title"])
@@ -452,6 +509,8 @@ async def ducky_agent(ctx: JobContext):
             state.statement = str(data["statement"])
         state.code = data.get("code", "")
         state.cursor_line = int(data.get("cursorLine") or 1)
+        state.cursor_column = int(data.get("cursorColumn") or 1)
+        state.selected_code = str(data.get("selectedCode") or "")[:1000]
         if data.get("lastRun") is not None:
             state.last_run = data["lastRun"]
         if code_changed:
@@ -480,8 +539,14 @@ async def ducky_agent(ctx: JobContext):
             state.last_run = run
             if not can_speak_now():
                 return
+            is_submission = str(run.get("kind") or "").strip().lower() == "submit"
             if state.solved:
-                instructions = "The student just ran the tests and they ALL passed. Celebrate in one short sentence, then ask them about the time and space complexity."
+                if is_submission:
+                    instructions = "The student's submission was ACCEPTED on LeetCode. Celebrate briefly in one short sentence, then ask about the time and space complexity."
+                else:
+                    instructions = "The student's test run passed the sample cases. Congratulate them briefly, then ask if there are any edge cases to double-check before submitting."
+            elif is_submission:
+                instructions = "The student's submission failed on LeetCode. In one or two sentences, point them at the failure with a question, not the fix. You may highlight the relevant line."
             else:
                 instructions = "The student just ran the tests and some failed. In one or two sentences, point them at the failure with a question, not the fix. You may highlight the relevant line."
             session.generate_reply(
@@ -494,6 +559,28 @@ async def ducky_agent(ctx: JobContext):
             if can_speak_now():
                 session.generate_reply(
                     instructions=f"The student just opened a new problem. In one sentence, name it and ask them to restate it in their own words.\n\n{state.context_block()}"
+                )
+
+        elif kind == "mode_changed":
+            next_mode = str(event.get("mode") or "").strip().lower()
+            if next_mode in VALID_MODES:
+                state.mentor_mode = next_mode
+                logger.info("mentor mode switched to %s", next_mode)
+
+        elif kind == "quick_action":
+            action = str(event.get("action") or "").strip().lower()
+            prompt = QUICK_ACTION_PROMPTS.get(action)
+            if prompt and can_speak_now():
+                session.generate_reply(
+                    instructions=f"{prompt}\n\n{state.context_block()}"
+                )
+
+        elif kind == "user_message":
+            text = str(event.get("text") or "").strip()[:1000]
+            if text:
+                session.generate_reply(
+                    user_input=text,
+                    instructions=state.context_block(),
                 )
 
     ctx.room.register_text_stream_handler(
@@ -524,6 +611,7 @@ async def ducky_agent(ctx: JobContext):
                 or state.solved
                 or state.nudged_since_activity
                 or state.nudges_this_problem >= MAX_NUDGES_PER_PROBLEM
+                or state.mentor_mode == "interview"
                 or idle_for < IDLE_NUDGE_SECONDS
                 or not can_speak_now()
             ):

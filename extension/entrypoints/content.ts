@@ -9,6 +9,7 @@ import {
   formatLanguageLabel,
   isSettledResult,
 } from '../utils/types';
+import { parseLeetCodeResult, parseResultStatus } from '../utils/parsers';
 
 const CONTENT_SOURCE = 'ducky-content-script';
 const BRIDGE_SOURCE = 'ducky-monaco-bridge';
@@ -166,25 +167,6 @@ export default defineContentScript({
       safeSend('DUCKY_PROBLEM_UPDATE', payload);
     }
 
-    function parseResultStatus(text: string): string | null {
-      const matchers: Array<[RegExp, string]> = [
-        [/\bAccepted\b/i, 'Accepted'],
-        [/\bWrong Answer\b/i, 'Wrong Answer'],
-        [/\bRuntime Error\b/i, 'Runtime Error'],
-        [/\b(Compile Error|Compilation Error)\b/i, 'Compilation Error'],
-        [/\bTime Limit Exceeded\b/i, 'Time Limit Exceeded'],
-        [/\bMemory Limit Exceeded\b/i, 'Memory Limit Exceeded'],
-        [/\bOutput Limit Exceeded\b/i, 'Output Limit Exceeded'],
-        [/\bJudging\b/i, 'Judging'],
-        [/\bPending\b/i, 'Pending'],
-      ];
-
-      for (const [pattern, label] of matchers) {
-        if (pattern.test(text)) return label;
-      }
-      return null;
-    }
-
     function detectResult(force = false) {
       const submissionSelectors = [
         '[data-e2e-locator="submission-result"]',
@@ -210,21 +192,18 @@ export default defineContentScript({
           })
           .map((el) => {
             const headerText = (el as HTMLElement).innerText?.trim() || el.textContent?.trim() || '';
-            // Grab a slightly richer nearby container for test case input/expected/output details.
+            // Grab a slightly richer nearby container for test case input/expected/output/metrics.
             let detailsEl: Element = el;
             let parent: Element | null = el.parentElement;
-            for (let i = 0; i < 3 && parent; i++) {
+            for (let i = 0; i < 4 && parent; i++) {
               const parentText = (parent as HTMLElement).innerText?.trim() || '';
-              if (parentText.length > headerText.length && parentText.length <= 2400) {
+              if (parentText.length > headerText.length && parentText.length <= 3200) {
                 detailsEl = parent;
               }
               parent = parent.parentElement;
             }
             const details =
-              ((detailsEl as HTMLElement).innerText || detailsEl.textContent || '')
-                .replace(/\n{3,}/g, '\n\n')
-                .trim()
-                .slice(0, MAX_RESULT_CHARS);
+              (detailsEl as HTMLElement).innerText || detailsEl.textContent || '';
 
             return { kind, headerText, details };
           })
@@ -238,21 +217,13 @@ export default defineContentScript({
       const best = candidates[0];
       if (!best) return;
 
-      const status = parseResultStatus(best.headerText);
-      if (!status) return;
-
-      const passedMatch = best.details.match(
-        /(\d+)\s*\/\s*(\d+)\s*(?:test ?cases?|tests?)/i,
+      const payload = parseLeetCodeResult(
+        best.headerText,
+        best.details,
+        best.kind,
+        MAX_RESULT_CHARS,
       );
-
-      const payload: ResultInfo = {
-        kind: best.kind,
-        status,
-        passed: passedMatch ? Number(passedMatch[1]) : null,
-        total: passedMatch ? Number(passedMatch[2]) : null,
-        details: best.details,
-        timestamp: Date.now(),
-      };
+      if (!payload) return;
 
       const snapshot = JSON.stringify({
         kind: payload.kind,
@@ -267,6 +238,16 @@ export default defineContentScript({
       lastResultSnapshot = snapshot;
       currentResult = payload;
       safeSend('DUCKY_RESULT_UPDATE', payload);
+
+      // Automatically highlight runtime/compilation error lines inside Monaco.
+      if (isSettledResult(payload.status) && payload.errorLine) {
+        const note = payload.errorMessage
+          ? payload.errorMessage.slice(0, 72)
+          : `${payload.status} on line ${payload.errorLine}`;
+        currentHighlight = { line: payload.errorLine, note };
+        postToBridge('HIGHLIGHT_LINE', currentHighlight);
+        safeSend('DUCKY_HIGHLIGHT_AUTO', currentHighlight);
+      }
 
       if (isSettledResult(payload.status) && pendingRunWaiters.length > 0) {
         const waiters = pendingRunWaiters.splice(0, pendingRunWaiters.length);

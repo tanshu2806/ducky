@@ -1,3 +1,7 @@
+export type MentorMode = 'mentor' | 'interview' | 'explain';
+
+export type QuickAction = 'hint' | 'review' | 'complexity' | 'dry_run';
+
 export interface ProblemInfo {
   problemId: string;
   title: string;
@@ -12,6 +16,8 @@ export interface CodeInfo {
   language: string;
   lineCount: number;
   cursorLine: number;
+  cursorColumn?: number;
+  selectedCode?: string;
 }
 
 export interface ResultInfo {
@@ -21,6 +27,14 @@ export interface ResultInfo {
   total: number | null;
   details: string;
   timestamp: number;
+  input?: string | null;
+  expected?: string | null;
+  output?: string | null;
+  stdout?: string | null;
+  runtime?: string | null;
+  memory?: string | null;
+  errorMessage?: string | null;
+  errorLine?: number | null;
 }
 
 export interface SuggestionInfo {
@@ -40,6 +54,29 @@ export interface TabSnapshot {
   suggestion: SuggestionInfo | null;
   highlight: HighlightInfo | null;
 }
+
+export interface TranscriptEntry {
+  id: string;
+  speaker: 'you' | 'ducky';
+  text: string;
+  final: boolean;
+}
+
+export interface HistoryEntry {
+  problemId: string;
+  title: string;
+  difficulty: string;
+  language: string;
+  url: string;
+  solved: boolean;
+  lastStatus: string | null;
+  attempts: number;
+  notes: string;
+  complexity: string;
+  lastVisitedAt: number;
+}
+
+export type ServerHealth = 'checking' | 'online' | 'offline';
 
 export function extractProblemSlug(url: string | undefined | null): string {
   if (!url) return 'unknown';
