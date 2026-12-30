@@ -5,6 +5,7 @@ import {
   RoomConfiguration,
   type VideoGrant,
 } from 'livekit-server-sdk';
+import crypto from 'node:crypto';
 
 type ConnectionDetails = {
   serverUrl: string;
@@ -40,16 +41,20 @@ export async function POST(req: Request) {
       throw new Error('LIVEKIT_API_SECRET is not defined');
     }
 
-    // Parse room config from request body.
-    const body = await req.json();
-    const roomConfig = body?.room_config
-      ? RoomConfiguration.fromJson(body.room_config, { ignoreUnknownFields: true })
-      : new RoomConfiguration();
+    // Pin agent dispatch to the configured server agent name instead of trusting client input.
+    const configuredAgent = process.env.AGENT_NAME?.trim() || 'ducky';
+    const body = await req.json().catch(() => ({}));
+    const requestedAgent = body?.room_config?.agents?.[0]?.agentName;
+    const agentName = requestedAgent === configuredAgent ? requestedAgent : configuredAgent;
+    const roomConfig = RoomConfiguration.fromJson(
+      { agents: [{ agentName }] },
+      { ignoreUnknownFields: true }
+    );
 
-    // Generate participant token
+    // Generate cryptographically random participant identity and room name.
     const participantName = 'user';
-    const participantIdentity = `voice_assistant_user_${Math.floor(Math.random() * 10_000)}`;
-    const roomName = `voice_assistant_room_${Math.floor(Math.random() * 10_000)}`;
+    const participantIdentity = `voice_assistant_user_${crypto.randomBytes(4).toString('hex')}`;
+    const roomName = `voice_assistant_room_${crypto.randomBytes(4).toString('hex')}`;
 
     const participantToken = await createParticipantToken(
       { identity: participantIdentity, name: participantName },

@@ -20,7 +20,7 @@ const RUN_TIMEOUT_MS = 25000;
 export default defineContentScript({
   matches: ['https://leetcode.com/problems/*'],
 
-  main() {
+  main(ctx) {
     console.log('[Ducky] LeetCode content script active');
 
     let currentProblemId = extractProblemSlug(window.location.href);
@@ -33,7 +33,10 @@ export default defineContentScript({
     let lastProblemSnapshot = '';
     let lastResultSnapshot = '';
     let debounceTimer: ReturnType<typeof setTimeout> | undefined;
-    let pendingRunWaiters: Array<(result: ResultInfo) => void> = [];
+    let pendingRunWaiters: Array<{
+      resolve: (result: ResultInfo) => void;
+      reject: (error: Error) => void;
+    }> = [];
     let runInProgress = false;
 
     function postToBridge(type: string, payload?: unknown) {
@@ -252,7 +255,7 @@ export default defineContentScript({
       if (isSettledResult(payload.status) && pendingRunWaiters.length > 0) {
         const waiters = pendingRunWaiters.splice(0, pendingRunWaiters.length);
         runInProgress = false;
-        waiters.forEach((resolve) => resolve(payload));
+        waiters.forEach(({ resolve }) => resolve(payload));
       }
     }
 
@@ -260,14 +263,18 @@ export default defineContentScript({
       const nextId = extractProblemSlug(window.location.href);
       if (nextId === currentProblemId) return;
 
+      const canceledWaiters = pendingRunWaiters.splice(0, pendingRunWaiters.length);
+      runInProgress = false;
+      canceledWaiters.forEach(({ reject }) =>
+        reject(new Error('Problem changed while running tests.')),
+      );
+
       currentProblemId = nextId;
       currentResult = null;
       currentSuggestion = null;
       currentHighlight = null;
       lastProblemSnapshot = '';
       lastResultSnapshot = '';
-      pendingRunWaiters = [];
-      runInProgress = false;
 
       postToBridge('CLEAR_MARKS');
       postToBridge('REQUEST_CODE_SYNC');
@@ -311,7 +318,21 @@ export default defineContentScript({
     function triggerRunAndWait(): Promise<ResultInfo> {
       return new Promise((resolve, reject) => {
         if (runInProgress) {
-          pendingRunWaiters.push(resolve);
+          const sharedTimer = setTimeout(() => {
+            pendingRunWaiters = pendingRunWaiters.filter((w) => w !== waiter);
+            reject(new Error('Timed out waiting for LeetCode test results.'));
+          }, RUN_TIMEOUT_MS);
+          const waiter = {
+            resolve: (res: ResultInfo) => {
+              clearTimeout(sharedTimer);
+              resolve(res);
+            },
+            reject: (err: Error) => {
+              clearTimeout(sharedTimer);
+              reject(err);
+            },
+          };
+          pendingRunWaiters.push(waiter);
           return;
         }
 
@@ -326,8 +347,19 @@ export default defineContentScript({
         const previousResult = lastResultSnapshot;
         lastResultSnapshot = '';
 
+        const waiter = {
+          resolve: (res: ResultInfo) => {
+            clearTimeout(timer);
+            resolve(res);
+          },
+          reject: (err: Error) => {
+            clearTimeout(timer);
+            reject(err);
+          },
+        };
+
         const timer = setTimeout(() => {
-          pendingRunWaiters = pendingRunWaiters.filter((fn) => fn !== resolve);
+          pendingRunWaiters = pendingRunWaiters.filter((w) => w !== waiter);
           runInProgress = false;
           if (currentResult && isSettledResult(currentResult.status)) {
             resolve(currentResult);
@@ -337,11 +369,7 @@ export default defineContentScript({
           }
         }, RUN_TIMEOUT_MS);
 
-        const wrappedResolve = (res: ResultInfo) => {
-          clearTimeout(timer);
-          resolve(res);
-        };
-        pendingRunWaiters.push(wrappedResolve);
+        pendingRunWaiters.push(waiter);
 
         // Poll briefly during execution in case LeetCode updates the panel with
         // attributes that don't always trigger our debounced observer fast enough.
@@ -356,23 +384,38 @@ export default defineContentScript({
       });
     }
 
-    // Receive updates from the MAIN-world Monaco bridge.
-    window.addEventListener('message', (event) => {
+    // Receive updates from the MAIN-world Monaco bridge (strictly validate untrusted page payloads).
+    const onWindowMessage = (event: MessageEvent) => {
       if (event.source !== window || event.origin !== window.location.origin) return;
       const message = event.data;
-      if (message?.source !== BRIDGE_SOURCE) return;
+      if (message?.source !== BRIDGE_SOURCE || typeof message.type !== 'string') return;
 
       switch (message.type) {
         case 'DUCKY_CODE_UPDATE': {
-          currentCode = message.payload as CodeInfo;
+          const p = message.payload;
+          if (!p || typeof p.code !== 'string') return;
+          currentCode = {
+            code: p.code.slice(0, 12_000),
+            language: typeof p.language === 'string' ? p.language.slice(0, 40) : 'plaintext',
+            lineCount: Number.isFinite(p.lineCount) ? Math.max(1, Number(p.lineCount)) : 1,
+            cursorLine: Number.isFinite(p.cursorLine) ? Math.max(1, Number(p.cursorLine)) : 1,
+            cursorColumn: Number.isFinite(p.cursorColumn) ? Math.max(1, Number(p.cursorColumn)) : 1,
+            selectedCode: typeof p.selectedCode === 'string' ? p.selectedCode.slice(0, 1000) : '',
+          };
           safeSend('DUCKY_CODE_UPDATE', currentCode);
           // Re-check language in case Monaco switched before the button text updated.
           sendProblemUpdate(false);
           break;
         }
         case 'DUCKY_SUGGESTION_ACCEPTED': {
+          const p = message.payload;
           currentSuggestion = null;
-          safeSend('DUCKY_SUGGESTION_ACCEPTED', message.payload);
+          if (p && typeof p.code === 'string') {
+            safeSend('DUCKY_SUGGESTION_ACCEPTED', {
+              line: Number.isFinite(p.line) ? Number(p.line) : 1,
+              code: p.code.slice(0, 500),
+            });
+          }
           break;
         }
         case 'DUCKY_SUGGESTION_DISMISSED': {
@@ -387,7 +430,7 @@ export default defineContentScript({
           break;
         }
       }
-    });
+    };
 
     // Handle commands from the Ducky side panel (initial sync & LiveKit RPCs).
     browser.runtime.onMessage.addListener((message: any, _sender, sendResponse) => {
@@ -474,6 +517,8 @@ export default defineContentScript({
       return false;
     });
 
+    window.addEventListener('message', onWindowMessage);
+
     const observer = new MutationObserver(() => {
       if (debounceTimer !== undefined) {
         clearTimeout(debounceTimer);
@@ -493,6 +538,13 @@ export default defineContentScript({
     });
 
     window.addEventListener('popstate', handleRouteChange);
+
+    ctx.onInvalidated(() => {
+      observer.disconnect();
+      if (debounceTimer !== undefined) clearTimeout(debounceTimer);
+      window.removeEventListener('message', onWindowMessage);
+      window.removeEventListener('popstate', handleRouteChange);
+    });
 
     sendProblemUpdate(true);
     detectResult();

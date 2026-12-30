@@ -38,7 +38,14 @@ const LIVEKIT_URL = process.env.LIVEKIT_URL || '';
 const LIVEKIT_API_KEY = process.env.LIVEKIT_API_KEY || '';
 const LIVEKIT_API_SECRET = process.env.LIVEKIT_API_SECRET || '';
 const DEFAULT_AGENT_NAME = process.env.AGENT_NAME || 'ducky';
+const ALLOWED_AGENTS = new Set(
+  (process.env.ALLOWED_AGENTS || DEFAULT_AGENT_NAME)
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean),
+);
 const AUTH_SECRET = process.env.DUCKY_TOKEN_SECRET || '';
+const TRUST_PROXY = process.env.TRUST_PROXY === 'true';
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
   .split(',')
   .map((s) => s.trim())
@@ -47,6 +54,7 @@ const ALLOW_INSECURE = process.env.ALLOW_INSECURE_TOKEN_SERVER === 'true';
 
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX = Number(process.env.RATE_LIMIT_MAX || 25);
+const RATE_LIMIT_MAX_KEYS = 5_000;
 const hits = new Map();
 
 function base64url(input) {
@@ -92,9 +100,23 @@ function signLiveKitJwt({ apiKey, apiSecret, identity, name, roomName, agentName
   return `${signingInput}.${signature}`;
 }
 
+function isDefaultAllowedOrigin(origin) {
+  if (origin.startsWith('chrome-extension://') || origin.startsWith('moz-extension://')) {
+    return true;
+  }
+  try {
+    const parsed = new URL(origin);
+    return parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+  } catch {
+    return false;
+  }
+}
+
 function resolveCorsOrigin(origin) {
-  if (!origin) return '*';
-  if (ALLOWED_ORIGINS.length === 0) return origin;
+  if (!origin) return '';
+  if (ALLOWED_ORIGINS.length === 0) {
+    return isDefaultAllowedOrigin(origin) ? origin : '';
+  }
   if (ALLOWED_ORIGINS.includes('*') || ALLOWED_ORIGINS.includes(origin)) {
     return origin;
   }
@@ -113,13 +135,26 @@ function setCorsHeaders(req, res) {
     'Content-Type, Authorization, X-Ducky-Token',
   );
   res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
 }
 
 function checkRateLimit(ip) {
   const now = Date.now();
+  // Prune expired entries opportunistically to prevent unbounded memory growth.
+  if (hits.size > 100 || hits.size >= RATE_LIMIT_MAX_KEYS) {
+    for (const [key, timestamps] of hits) {
+      const fresh = timestamps.filter((ts) => now - ts < RATE_LIMIT_WINDOW_MS);
+      if (fresh.length === 0) hits.delete(key);
+      else hits.set(key, fresh);
+    }
+  }
   const list = (hits.get(ip) || []).filter((ts) => now - ts < RATE_LIMIT_WINDOW_MS);
   if (list.length >= RATE_LIMIT_MAX) {
     hits.set(ip, list);
+    return false;
+  }
+  if (!hits.has(ip) && hits.size >= RATE_LIMIT_MAX_KEYS) {
     return false;
   }
   list.push(now);
@@ -158,8 +193,11 @@ function isAuthorized(req) {
   const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
   const custom = String(req.headers['x-ducky-token'] || '').trim();
   const candidate = bearer || custom;
-  if (!candidate || candidate.length !== AUTH_SECRET.length) return false;
-  return crypto.timingSafeEqual(Buffer.from(candidate), Buffer.from(AUTH_SECRET));
+  if (!candidate) return false;
+  const candidateBuf = Buffer.from(candidate, 'utf8');
+  const secretBuf = Buffer.from(AUTH_SECRET, 'utf8');
+  if (candidateBuf.length !== secretBuf.length) return false;
+  return crypto.timingSafeEqual(candidateBuf, secretBuf);
 }
 
 function sendJson(res, status, data) {
@@ -191,9 +229,16 @@ export function createTokenServer() {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/token') {
-      const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'local')
-        .split(',')[0]
-        .trim();
+      const origin = req.headers.origin;
+      if (origin && !resolveCorsOrigin(origin)) {
+        sendJson(res, 403, { error: 'Origin not allowed.' });
+        return;
+      }
+
+      const forwardedIp = TRUST_PROXY
+        ? String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()
+        : '';
+      const ip = forwardedIp || req.socket.remoteAddress || 'local';
 
       if (!checkRateLimit(ip)) {
         sendJson(res, 429, { error: 'Too many requests. Please wait a minute.' });
@@ -214,11 +259,14 @@ export function createTokenServer() {
 
       try {
         const body = await readJsonBody(req);
-        const requestedAgent =
+        const requestedAgent = String(
           body?.room_config?.agents?.[0]?.agentName ||
-          body?.room_config?.agents?.[0]?.agent_name ||
-          DEFAULT_AGENT_NAME;
-        const agentName = String(requestedAgent).trim() || DEFAULT_AGENT_NAME;
+            body?.room_config?.agents?.[0]?.agent_name ||
+            DEFAULT_AGENT_NAME,
+        ).trim();
+        const agentName = ALLOWED_AGENTS.has(requestedAgent)
+          ? requestedAgent
+          : DEFAULT_AGENT_NAME;
         const participantName = 'user';
         const participantIdentity = `ducky_ext_user_${crypto.randomBytes(4).toString('hex')}`;
         const roomName = `ducky_room_${crypto.randomBytes(4).toString('hex')}`;

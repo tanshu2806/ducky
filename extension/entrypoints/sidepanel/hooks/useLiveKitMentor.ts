@@ -36,6 +36,24 @@ const MAX_CODE_CHARS = 8000;
 const MAX_STATEMENT_CHARS = 4000;
 const MAX_TRANSCRIPT_ITEMS = 10;
 
+const RPC_METHODS = [
+  'ducky.suggestLine',
+  'ducky.highlightLine',
+  'ducky.clearMarks',
+  'ducky.runTests',
+  'ducky.openProblem',
+] as const;
+
+function unregisterRoomRpcHandlers(room: Room) {
+  for (const name of RPC_METHODS) {
+    try {
+      room.unregisterRpcMethod(name);
+    } catch {
+      // Ignore if not registered or room already closed.
+    }
+  }
+}
+
 export function compactResultPayload(result: ResultInfo | null) {
   if (!result) return null;
   return {
@@ -96,6 +114,8 @@ export function useLiveKitMentor({
   const roomRef = useRef<Room | null>(null);
   const audioContainerRef = useRef<HTMLDivElement | null>(null);
   const rpcRunInFlightRef = useRef(false);
+  const connectAttemptRef = useRef(0);
+  const lastAudioLevelRef = useRef(0);
   const latestRef = useRef({ problem, code, result, mentorMode });
   latestRef.current = { problem, code, result, mentorMode };
 
@@ -418,9 +438,12 @@ export function useLiveKitMentor({
       setIsBusy(false);
 
       if (audioContainerRef.current) {
-        audioContainerRef.current.innerHTML = '';
+        audioContainerRef.current.replaceChildren();
       }
+      unregisterRoomRpcHandlers(room);
     };
+
+    const attemptId = ++connectAttemptRef.current;
 
     room.on(RoomEvent.TrackSubscribed, handleTrackSubscribed);
     room.on(RoomEvent.TrackUnsubscribed, handleTrackUnsubscribed);
@@ -452,6 +475,12 @@ export function useLiveKitMentor({
         }),
       });
 
+      if (connectAttemptRef.current !== attemptId) {
+        unregisterRoomRpcHandlers(room);
+        await room.disconnect().catch(() => undefined);
+        return;
+      }
+
       if (!response.ok) {
         throw new Error(
           `Token request failed (${response.status}): ${await response.text()}`,
@@ -464,7 +493,18 @@ export function useLiveKitMentor({
       }
 
       await room.connect(connection.serverUrl, connection.participantToken);
+      if (connectAttemptRef.current !== attemptId) {
+        unregisterRoomRpcHandlers(room);
+        await room.disconnect().catch(() => undefined);
+        return;
+      }
+
       await room.localParticipant.setMicrophoneEnabled(true);
+      if (connectAttemptRef.current !== attemptId) {
+        unregisterRoomRpcHandlers(room);
+        await room.disconnect().catch(() => undefined);
+        return;
+      }
 
       setServerHealth('online');
       setIsMuted(false);
@@ -472,8 +512,14 @@ export function useLiveKitMentor({
       updateAgentPresence();
       sendEditorSnapshot(room);
     } catch (error) {
+      if (connectAttemptRef.current !== attemptId) {
+        unregisterRoomRpcHandlers(room);
+        await room.disconnect().catch(() => undefined);
+        return;
+      }
       console.error('[Ducky] Connection failed:', error);
       roomRef.current = null;
+      unregisterRoomRpcHandlers(room);
       await room.disconnect().catch(() => undefined);
 
       setVoiceStatus('error');
@@ -482,7 +528,9 @@ export function useLiveKitMentor({
       );
       void checkServerHealth();
     } finally {
-      setIsBusy(false);
+      if (connectAttemptRef.current === attemptId) {
+        setIsBusy(false);
+      }
     }
   }, [
     authToken,
@@ -494,6 +542,7 @@ export function useLiveKitMentor({
   ]);
 
   const disconnect = useCallback(async () => {
+    connectAttemptRef.current += 1;
     const room = roomRef.current;
     if (!room) return;
 
@@ -504,6 +553,7 @@ export function useLiveKitMentor({
       console.warn('[Ducky] Microphone shutdown:', error);
     }
 
+    unregisterRoomRpcHandlers(room);
     await room.disconnect();
     roomRef.current = null;
     setVoiceStatus('disconnected');
@@ -528,17 +578,23 @@ export function useLiveKitMentor({
     }
   }, [isMuted]);
 
-  // Smooth real-time audio meter while connected.
+  // Smooth real-time audio meter while connected (skip redundant re-renders when silent).
   useEffect(() => {
     if (voiceStatus !== 'connected') {
-      setAudioLevel(0);
+      if (lastAudioLevelRef.current !== 0) {
+        lastAudioLevelRef.current = 0;
+        setAudioLevel(0);
+      }
       return;
     }
 
     const timer = setInterval(() => {
       const room = roomRef.current;
       if (!room || room.state !== ConnectionState.Connected) {
-        setAudioLevel(0);
+        if (lastAudioLevelRef.current !== 0) {
+          lastAudioLevelRef.current = 0;
+          setAudioLevel(0);
+        }
         return;
       }
       const localLevel = room.localParticipant.audioLevel || 0;
@@ -548,8 +604,12 @@ export function useLiveKitMentor({
           agentLevel = Math.max(agentLevel, participant.audioLevel || 0);
         }
       }
-      setAudioLevel(Math.min(1, Math.max(localLevel, agentLevel)));
-    }, 100);
+      const next = Math.min(1, Math.max(localLevel, agentLevel));
+      if (Math.abs(next - lastAudioLevelRef.current) > 0.015 || (next === 0 && lastAudioLevelRef.current !== 0)) {
+        lastAudioLevelRef.current = next;
+        setAudioLevel(next);
+      }
+    }, 120);
 
     return () => clearInterval(timer);
   }, [voiceStatus]);
@@ -573,12 +633,14 @@ export function useLiveKitMentor({
     }
   }, [mentorMode, voiceStatus, sendEvent]);
 
-  // Clean up on unmount.
+  // Clean up on unmount (invalidating any in-flight connect attempt).
   useEffect(() => {
     return () => {
+      connectAttemptRef.current += 1;
       const room = roomRef.current;
       roomRef.current = null;
       if (room) {
+        unregisterRoomRpcHandlers(room);
         void room.disconnect();
       }
     };

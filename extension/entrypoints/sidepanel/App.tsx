@@ -199,8 +199,11 @@ function App() {
   useEffect(() => {
     const handleMessage = (
       message: { type?: string; payload?: unknown },
-      sender: { tab?: { id?: number } },
+      sender: { id?: string; tab?: { id?: number } },
     ) => {
+      if (sender.id && sender.id !== browser.runtime.id) {
+        return;
+      }
       if (
         sender.tab?.id !== undefined &&
         activeTabIdRef.current !== null &&
@@ -218,6 +221,17 @@ function App() {
         case 'DUCKY_PROBLEM_UPDATE':
           if (message.payload) {
             const nextProblem = message.payload as ProblemInfo;
+            const prevId = latestProblemRef.current?.problemId;
+            if (
+              prevId &&
+              nextProblem.problemId &&
+              nextProblem.problemId !== 'unknown' &&
+              prevId !== nextProblem.problemId
+            ) {
+              setResult(null);
+              setSuggestion(null);
+              setHighlight(null);
+            }
             setProblem(nextProblem);
             updateHistory((prev) => upsertProblemVisit(prev, nextProblem));
           }

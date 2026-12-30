@@ -437,7 +437,7 @@ export default defineContentScript({
       return true;
     }
 
-    window.addEventListener('message', (event) => {
+    const onMessage = (event: MessageEvent) => {
       if (event.source !== window || event.origin !== window.location.origin) return;
       const message = event.data;
       if (message?.source !== CONTENT_SOURCE) return;
@@ -477,11 +477,20 @@ export default defineContentScript({
           dismissSuggestion();
           break;
       }
-    });
+    };
+
+    window.addEventListener('message', onMessage);
 
     // Keep polling lightly so SPA navigation, language switches, or rebuilt
     // Monaco editors always reconnect automatically.
     connectToMonaco();
-    setInterval(connectToMonaco, 1200);
+    const reconnectTimer = setInterval(connectToMonaco, 2000);
+
+    window.addEventListener('pagehide', () => {
+      clearInterval(reconnectTimer);
+      if (debounceTimer !== undefined) clearTimeout(debounceTimer);
+      window.removeEventListener('message', onMessage);
+      detachListeners();
+    });
   },
 });
