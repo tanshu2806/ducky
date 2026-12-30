@@ -44,6 +44,27 @@ logger = logging.getLogger("ducky")
 
 load_dotenv(".env.local")
 
+if os.getenv("LOG_FORMAT", "").lower() == "json":
+
+    class _JsonLogFormatter(logging.Formatter):
+        def format(self, record: logging.LogRecord) -> str:
+            payload: dict[str, Any] = {
+                "ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S%z"),
+                "level": record.levelname,
+                "logger": record.name,
+                "msg": record.getMessage(),
+            }
+            if record.exc_info:
+                payload["exc"] = self.formatException(record.exc_info)
+            return json.dumps(payload)
+
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(_JsonLogFormatter())
+    logger.handlers.clear()
+    logger.addHandler(_handler)
+    logger.setLevel(os.getenv("LOG_LEVEL", "INFO").upper())
+    logger.propagate = False
+
 # Topics the web app sends on. Keep in sync with web/hooks/useDuckyBridge.ts.
 TOPIC_EDITOR = "ducky.editor"
 TOPIC_EVENT = "ducky.event"
@@ -58,6 +79,16 @@ MENTOR_VOICE = os.getenv("MENTOR_VOICE", "fa4c9eb3dccc4806b382b40d61c6b10a")
 # and how many unprompted nudges Ducky may give per problem.
 IDLE_NUDGE_SECONDS = float(os.getenv("IDLE_NUDGE_SECONDS", "35"))
 MAX_NUDGES_PER_PROBLEM = int(os.getenv("MAX_NUDGES_PER_PROBLEM", "3"))
+MAX_CHAT_MESSAGES = int(os.getenv("MAX_CHAT_MESSAGES", "40"))
+
+
+def _trim_messages(items: list[Any], max_messages: int = MAX_CHAT_MESSAGES) -> list[Any]:
+    """Keep leading system/developer message(s) plus the most recent conversation turns."""
+    if max_messages <= 0 or len(items) <= max_messages:
+        return items
+    head = [m for m in items[:1] if getattr(m, "role", None) in {"system", "developer"}]
+    tail_budget = max(1, max_messages - len(head))
+    return head + items[-tail_budget:]
 
 INSTRUCTIONS = textwrap.dedent(
     """\
@@ -344,16 +375,26 @@ class Mentor(Agent):
         # Set while a tool triggers a front-end action, so the matching event
         # from the app doesn't cause a second, duplicate reply.
         self.expecting_tool_event: set[str] = set()
+        self.metrics: dict[str, int] = {
+            "turns": 0,
+            "rpc_calls": 0,
+            "rpc_errors": 0,
+        }
 
     async def on_user_turn_completed(
         self, turn_ctx: ChatContext, new_message: ChatMessage
     ) -> None:
-        # Show the model the live editor for this turn only, so history stays small.
+        # Show the model the live editor for this turn only and cap history length for cost control.
         self.state.mark_activity()
+        self.metrics["turns"] += 1
+        trimmed = _trim_messages(list(turn_ctx.items), MAX_CHAT_MESSAGES)
+        if len(trimmed) < len(turn_ctx.items):
+            turn_ctx.items[:] = trimmed
         turn_ctx.add_message(role="system", content=self.state.context_block())
 
     async def _call_editor(self, method: str, payload: dict[str, Any]) -> str:
         """Call an RPC method in the student's browser."""
+        self.metrics["rpc_calls"] += 1
         room = get_job_context().room
         identity = self.state.user_identity or next(
             (
@@ -364,13 +405,18 @@ class Mentor(Agent):
             None,
         )
         if not identity:
+            self.metrics["rpc_errors"] += 1
             raise RuntimeError("editor not connected")
-        return await room.local_participant.perform_rpc(
-            destination_identity=identity,
-            method=method,
-            payload=json.dumps(payload),
-            response_timeout=8.0,
-        )
+        try:
+            return await room.local_participant.perform_rpc(
+                destination_identity=identity,
+                method=method,
+                payload=json.dumps(payload),
+                response_timeout=8.0,
+            )
+        except Exception:
+            self.metrics["rpc_errors"] += 1
+            raise
 
     @function_tool
     async def dictate_code_line(
@@ -686,6 +732,19 @@ async def ducky_agent(ctx: JobContext):
             ),
         ),
     )
+
+    async def _log_session_summary() -> None:
+        logger.info(
+            "session_summary source=%s mode=%s turns=%d rpc_calls=%d rpc_errors=%d nudges=%d",
+            state.source,
+            state.mentor_mode,
+            mentor.metrics["turns"],
+            mentor.metrics["rpc_calls"],
+            mentor.metrics["rpc_errors"],
+            state.nudges_this_problem,
+        )
+
+    ctx.add_shutdown_callback(_log_session_summary)
 
     await ctx.connect()
 

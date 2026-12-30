@@ -56,6 +56,27 @@ const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX = Number(process.env.RATE_LIMIT_MAX || 25);
 const RATE_LIMIT_MAX_KEYS = 5_000;
 const hits = new Map();
+const startedAt = Date.now();
+const metrics = {
+  requestsTotal: 0,
+  tokensIssued: 0,
+  authFailures: 0,
+  rateLimited: 0,
+  originRejected: 0,
+};
+
+function logEvent(level, event, fields = {}) {
+  const entry = {
+    ts: new Date().toISOString(),
+    level,
+    service: 'ducky-token-server',
+    event,
+    ...fields,
+  };
+  const line = JSON.stringify(entry);
+  if (level === 'error') console.error(line);
+  else console.log(line);
+}
 
 function base64url(input) {
   return Buffer.from(input)
@@ -208,7 +229,27 @@ function sendJson(res, status, data) {
 
 export function createTokenServer() {
   return http.createServer(async (req, res) => {
+    const reqStart = Date.now();
+    const requestId =
+      String(req.headers['x-request-id'] || '').replace(/[^\w-]/g, '').slice(0, 64) ||
+      crypto.randomUUID();
+    res.setHeader('X-Request-Id', requestId);
+    metrics.requestsTotal += 1;
+
     setCorsHeaders(req, res);
+
+    const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+
+    res.on('finish', () => {
+      if (url.pathname === '/health' && res.statusCode === 200) return;
+      logEvent('info', 'http_request', {
+        requestId,
+        method: req.method,
+        path: url.pathname,
+        status: res.statusCode,
+        durationMs: Date.now() - reqStart,
+      });
+    });
 
     if (req.method === 'OPTIONS') {
       res.statusCode = 204;
@@ -216,14 +257,14 @@ export function createTokenServer() {
       return;
     }
 
-    const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
-
     if (req.method === 'GET' && url.pathname === '/health') {
       sendJson(res, 200, {
         ok: Boolean(LIVEKIT_URL && LIVEKIT_API_KEY && LIVEKIT_API_SECRET),
         service: 'ducky-token-server',
         agentName: DEFAULT_AGENT_NAME,
         authRequired: Boolean(AUTH_SECRET),
+        uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
+        metrics: { ...metrics },
       });
       return;
     }
@@ -231,7 +272,8 @@ export function createTokenServer() {
     if (req.method === 'POST' && url.pathname === '/api/token') {
       const origin = req.headers.origin;
       if (origin && !resolveCorsOrigin(origin)) {
-        sendJson(res, 403, { error: 'Origin not allowed.' });
+        metrics.originRejected += 1;
+        sendJson(res, 403, { error: 'Origin not allowed.', requestId });
         return;
       }
 
@@ -241,18 +283,22 @@ export function createTokenServer() {
       const ip = forwardedIp || req.socket.remoteAddress || 'local';
 
       if (!checkRateLimit(ip)) {
-        sendJson(res, 429, { error: 'Too many requests. Please wait a minute.' });
+        metrics.rateLimited += 1;
+        sendJson(res, 429, { error: 'Too many requests. Please wait a minute.', requestId });
         return;
       }
 
       if (!isAuthorized(req)) {
-        sendJson(res, 401, { error: 'Unauthorized. Check your Ducky API token.' });
+        metrics.authFailures += 1;
+        sendJson(res, 401, { error: 'Unauthorized. Check your Ducky API token.', requestId });
         return;
       }
 
       if (!LIVEKIT_URL || !LIVEKIT_API_KEY || !LIVEKIT_API_SECRET) {
+        logEvent('error', 'missing_livekit_credentials', { requestId });
         sendJson(res, 500, {
-          error: 'Missing LIVEKIT_URL, LIVEKIT_API_KEY, or LIVEKIT_API_SECRET.',
+          error: 'Server is missing LiveKit configuration.',
+          requestId,
         });
         return;
       }
@@ -280,6 +326,7 @@ export function createTokenServer() {
           agentName,
         });
 
+        metrics.tokensIssued += 1;
         sendJson(res, 200, {
           serverUrl: LIVEKIT_URL,
           roomName,
@@ -289,12 +336,13 @@ export function createTokenServer() {
       } catch (error) {
         sendJson(res, 400, {
           error: error instanceof Error ? error.message : 'Bad request',
+          requestId,
         });
       }
       return;
     }
 
-    sendJson(res, 404, { error: 'Not found' });
+    sendJson(res, 404, { error: 'Not found', requestId });
   });
 }
 
@@ -302,21 +350,26 @@ const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPat
 if (isMain) {
   const isLocalHost = HOST === '127.0.0.1' || HOST === 'localhost' || HOST === '::1';
   if (!isLocalHost && !AUTH_SECRET && !ALLOW_INSECURE) {
-    console.error(
-      'Refusing to bind non-localhost without DUCKY_TOKEN_SECRET set. Set DUCKY_TOKEN_SECRET or ALLOW_INSECURE_TOKEN_SERVER=true.',
-    );
+    logEvent('error', 'insecure_bind_refused', { host: HOST });
     process.exit(1);
   }
 
   const server = createTokenServer();
   server.listen(PORT, HOST, () => {
-    console.log(
-      `[Ducky Token Server] Listening on http://${HOST}:${PORT} (auth: ${AUTH_SECRET ? 'enabled' : 'local-open'}, agent: ${DEFAULT_AGENT_NAME})`,
-    );
-    if (!LIVEKIT_URL || !LIVEKIT_API_KEY || !LIVEKIT_API_SECRET) {
-      console.warn(
-        '[Ducky Token Server] Warning: LiveKit credentials are missing. Check agent/.env.local or token-server/.env.local.',
-      );
-    }
+    logEvent('info', 'server_started', {
+      host: HOST,
+      port: PORT,
+      auth: AUTH_SECRET ? 'enabled' : 'local-open',
+      agentName: DEFAULT_AGENT_NAME,
+      credentialsConfigured: Boolean(LIVEKIT_URL && LIVEKIT_API_KEY && LIVEKIT_API_SECRET),
+    });
   });
+
+  const shutdown = (signal) => {
+    logEvent('info', 'server_shutting_down', { signal });
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(1), 10_000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }

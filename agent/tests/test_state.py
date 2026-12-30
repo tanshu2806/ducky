@@ -148,3 +148,17 @@ def test_security_sanitizes_prompt_delimiter_and_validates_inputs():
     assert agent._safe_int("bad", default=1) == 1
     assert agent._safe_int(-5, default=1) == 1
     assert agent._safe_int(999_999, default=1) == 100_000
+
+
+def test_trim_messages_preserves_system_and_recent_turns():
+    class _Msg:
+        def __init__(self, role: str, idx: int) -> None:
+            self.role = role
+            self.idx = idx
+
+    items = [_Msg("system", 0)] + [_Msg("user", i) for i in range(1, 50)]
+    trimmed = agent._trim_messages(items, max_messages=10)
+    assert len(trimmed) == 10
+    assert trimmed[0].role == "system"
+    assert trimmed[-1].idx == 49
+    assert trimmed[1].idx == 41

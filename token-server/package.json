@@ -6,7 +6,8 @@
   "description": "Standalone zero-dependency LiveKit token server for Ducky LeetCode Edition.",
   "scripts": {
     "start": "node server.mjs",
-    "dev": "node --watch server.mjs"
+    "dev": "node --watch server.mjs",
+    "test": "node --test server.test.mjs"
   },
   "engines": {
     "node": ">=20"

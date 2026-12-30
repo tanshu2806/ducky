@@ -116,6 +116,7 @@ export function useLiveKitMentor({
   const rpcRunInFlightRef = useRef(false);
   const connectAttemptRef = useRef(0);
   const lastAudioLevelRef = useRef(0);
+  const lastSentSnapshotRef = useRef('');
   const latestRef = useRef({ problem, code, result, mentorMode });
   latestRef.current = { problem, code, result, mentorMode };
 
@@ -171,35 +172,43 @@ export function useLiveKitMentor({
     void checkServerHealth();
   }, [checkServerHealth]);
 
-  const sendEditorSnapshot = useCallback((room: Room | null) => {
-    if (!room || room.state !== ConnectionState.Connected) return;
-    const { problem: p, code: c, result: r, mentorMode: mode } = latestRef.current;
+  const sendEditorSnapshot = useCallback(
+    (room: Room | null, force = false) => {
+      if (!room || room.state !== ConnectionState.Connected) return;
+      const { problem: p, code: c, result: r, mentorMode: mode } = latestRef.current;
 
-    const snapshot = {
-      source: 'leetcode',
-      mentorMode: mode,
-      problemId: p?.problemId || 'unknown',
-      title: p?.title || 'Unknown problem',
-      difficulty: p?.difficulty || 'Unknown',
-      language:
-        p?.language && p.language !== 'Unknown'
-          ? p.language
-          : c?.language || 'Unknown',
-      url: p?.url || '',
-      statement: (p?.statement || '').slice(0, MAX_STATEMENT_CHARS),
-      code: (c?.code || '').slice(0, MAX_CODE_CHARS),
-      cursorLine: c?.cursorLine || 1,
-      cursorColumn: c?.cursorColumn || 1,
-      selectedCode: (c?.selectedCode || '').slice(0, 1000),
-      lastRun: r && isSettledResult(r.status) ? compactResultPayload(r) : null,
-    };
+      const snapshot = {
+        source: 'leetcode',
+        mentorMode: mode,
+        problemId: p?.problemId || 'unknown',
+        title: p?.title || 'Unknown problem',
+        difficulty: p?.difficulty || 'Unknown',
+        language:
+          p?.language && p.language !== 'Unknown'
+            ? p.language
+            : c?.language || 'Unknown',
+        url: p?.url || '',
+        statement: (p?.statement || '').slice(0, MAX_STATEMENT_CHARS),
+        code: (c?.code || '').slice(0, MAX_CODE_CHARS),
+        cursorLine: c?.cursorLine || 1,
+        cursorColumn: c?.cursorColumn || 1,
+        selectedCode: (c?.selectedCode || '').slice(0, 1000),
+        lastRun: r && isSettledResult(r.status) ? compactResultPayload(r) : null,
+      };
 
-    void room.localParticipant
-      .sendText(JSON.stringify(snapshot), { topic: TOPIC_EDITOR })
-      .catch((error) => {
-        console.warn('[Ducky] Failed to send editor snapshot:', error);
-      });
-  }, []);
+      const serialized = JSON.stringify(snapshot);
+      if (!force && serialized === lastSentSnapshotRef.current) return;
+      lastSentSnapshotRef.current = serialized;
+
+      void room.localParticipant
+        .sendText(serialized, { topic: TOPIC_EDITOR })
+        .catch((error) => {
+          lastSentSnapshotRef.current = '';
+          console.warn('[Ducky] Failed to send editor snapshot:', error);
+        });
+    },
+    [],
+  );
 
   const sendEvent = useCallback((event: Record<string, unknown>) => {
     const room = roomRef.current;
@@ -365,7 +374,7 @@ export function useLiveKitMentor({
 
     const handleParticipantConnected = () => {
       if (updateAgentPresence()) {
-        sendEditorSnapshot(room);
+        sendEditorSnapshot(room, true);
       }
     };
 
@@ -424,7 +433,7 @@ export function useLiveKitMentor({
     const handleReconnected = () => {
       setVoiceStatus('connected');
       updateAgentPresence();
-      sendEditorSnapshot(room);
+      sendEditorSnapshot(room, true);
     };
 
     const handleDisconnected = () => {
@@ -482,6 +491,15 @@ export function useLiveKitMentor({
       }
 
       if (!response.ok) {
+        if (response.status === 401) {
+          throw new Error('Authentication failed (401). Check your Bearer token in Settings.');
+        }
+        if (response.status === 403) {
+          throw new Error('Origin blocked (403). Add this extension ID to ALLOWED_ORIGINS on the server.');
+        }
+        if (response.status === 429) {
+          throw new Error('Too many requests (429). Wait a minute and try again.');
+        }
         throw new Error(
           `Token request failed (${response.status}): ${await response.text()}`,
         );
@@ -510,7 +528,7 @@ export function useLiveKitMentor({
       setIsMuted(false);
       setVoiceStatus('connected');
       updateAgentPresence();
-      sendEditorSnapshot(room);
+      sendEditorSnapshot(room, true);
     } catch (error) {
       if (connectAttemptRef.current !== attemptId) {
         unregisterRoomRpcHandlers(room);
@@ -519,13 +537,19 @@ export function useLiveKitMentor({
       }
       console.error('[Ducky] Connection failed:', error);
       roomRef.current = null;
+      lastSentSnapshotRef.current = '';
       unregisterRoomRpcHandlers(room);
       await room.disconnect().catch(() => undefined);
 
       setVoiceStatus('error');
-      setVoiceError(
-        error instanceof Error ? error.message : 'Unable to connect to Ducky.',
-      );
+      const rawMessage =
+        error instanceof Error ? error.message : 'Unable to connect to Ducky.';
+      const friendlyMessage = /NotAllowedError|Permission denied/i.test(rawMessage)
+        ? 'Microphone permission denied. Allow microphone access for this extension and try again.'
+        : /Failed to fetch|NetworkError/i.test(rawMessage)
+          ? 'Could not reach the token server. Make sure it is running or update Settings.'
+          : rawMessage;
+      setVoiceError(friendlyMessage);
       void checkServerHealth();
     } finally {
       if (connectAttemptRef.current === attemptId) {
